@@ -1,11 +1,13 @@
 # InsSilico
 
-Adaptive binder optimisation. Each round re-weights a position-specific
-scoring matrix by how the last round's designs scored, so the generator's
-prior moves toward the region of sequence space that is working.
+InsSilico is an adaptive framework for optimizing protein binders. It combines
+sequence design, structural prediction, and interface scoring in an iterative
+loop. After each round, the scores of the designs guide an update to a
+position-specific scoring matrix (PSSM), biasing the next round toward
+promising regions of sequence space.
 
-Generic in both proteins: give it any **target** to bind and any **binder**
-to redesign.
+The framework is designed to work with different protein targets and binder
+scaffolds: provide a target to bind and a binder to redesign.
 
 ```
 ProteinMPNN(PSSM) → sequence filters → co-fold → monomer gate
@@ -13,10 +15,11 @@ ProteinMPNN(PSSM) → sequence filters → co-fold → monomer gate
  PSSM update ← rank fusion ← interface scores ← epitope gate
 ```
 
-> **Status: under development, not yet benchmarked.** The open question is
-> whether feedback-guided sampling beats one-shot ProteinMPNN and a fixed
-> sequence prior. `configs/arms/` holds all three arms so the comparison can
-> be run on equal compute. No claim of improvement is made here.
+> **Status: under development and not yet benchmarked.** The central question
+> is whether feedback-guided sampling improves binder design over one-shot
+> ProteinMPNN sampling and a fixed sequence prior. Configuration files for all
+> three approaches are included in `configs/arms/` to support a comparison
+> under an equal-compute budget. No improvement is claimed at this stage.
 
 ---
 
@@ -27,64 +30,69 @@ git clone https://github.com/RzaMsv/InsSilico.git
 cd InsSilico
 pip install -e ".[dev]"
 
-inssilico demo          # full loop on synthetic data, no GPU, ~5 seconds
-pytest -q               # 60 tests, ~1 second
+inssilico demo          # Full loop on synthetic data; no GPU; ~5 seconds
+pytest -q               # 60 tests; ~1 second
 ```
 
-`demo` invents a hidden target sequence and a weak starting binder, then
-runs the real optimiser against a mock folder that scores by distance to
-the hidden sequence. A working loop must recover it:
+The demo creates a hidden target sequence and a weak starting binder, then runs
+the optimizer using a mock folding model that scores sequences by their
+similarity to the hidden target. Because the desired answer is known, the demo
+provides a simple way to check that the feedback loop moves in the right
+direction:
 
 ```
 hidden target : LMSYADTWFHVKGTGKPMCAVSTM
 starting point: LGMRGYTWGHVDGTGKPKMRWKHE   identity 42%
 
-  iter   1  generated   96  survived    1  entropy  3.587  best  0.118  ...
+  iter   1  generated   96  survived    1  entropy  3.587  best  0.272  ...
   iter  25  generated   74  survived   37  entropy  0.493  best  0.969  ...
 
 consensus     : LMSYADTWFHVKGTGKPMCAVSTM   identity 100%
 mean coef     : 0.464  (started at 0.000)
 ```
 
-That is the whole method, with the biology replaced by a known answer.
+Reproduce it with `inssilico demo --length 24 --batch 120 --iterations 25 --seed 1`.
+
+This example demonstrates the optimization loop with a synthetic objective. It
+does not establish performance on a biological design task.
 
 ---
 
-## It is not a pipeline
+## How it works
 
-A pipeline is a DAG. This has a cycle, and the distinction drives the
-design. Snakemake resolves its graph up front and cannot express "repeat
-until converged"; Nextflow's recursion is awkward. So:
+InsSilico runs a cycle rather than a fixed sequence of independent steps. This
+is why the loop is plain Python rather than a workflow manager: Snakemake and
+Nextflow are built around directed *acyclic* graphs and express "repeat until
+converged" awkwardly at best. A Python loop maintains the optimization state,
+updates the sequence prior, and decides when to stop. Computationally expensive
+work inside an iteration can be distributed using job arrays, cluster
+submissions, or another execution system.
 
-- **the loop is plain Python** — it owns the state and decides when to stop
-- **the fan-out is yours** — a job array, a cluster submission, whatever
-
-In method terms this is an **estimation-of-distribution algorithm**: a
-factorised categorical distribution over sequence space, reweighted by
-fitness. Cousin of the cross-entropy method.
-
----
+The method is an estimation-of-distribution algorithm: it maintains a
+factorized categorical distribution over sequences and updates that
+distribution using information from scored designs. It is related to the
+cross-entropy method.
 
 ## Architecture
 
 ```
 src/inssilico/
-├── core/          pure python + numpy. no gpu, no subprocess, no file formats
-│   ├── residue_map.py   the single source of truth for position indices
-│   ├── pssm.py          bias (L,21) + coef (L); the update rule
-│   ├── gates.py         hard constraints — pass/fail with a reason
-│   ├── scoring.py       rank fusion; ranks → update weights
-│   ├── cascade.py       tiers; records where each design died
-│   ├── archive.py       elites, re-seeded into later batches
-│   ├── convergence.py   entropy and best-score plateau detection
-│   └── loop.py          the optimiser; owns all mutable state
-├── adapters/      one file per external tool, behind three protocols
-└── io/            config, checkpoints, content-addressed cache
+├── core/          Pure Python + NumPy; no GPU, subprocesses, or file formats
+│   ├── residue_map.py   Source of truth for residue position indices
+│   ├── pssm.py          Bias (L, 21), coefficients (L), and update rule
+│   ├── gates.py         Hard constraints with pass/fail reasons
+│   ├── scoring.py       Rank fusion and weights for matrix updates
+│   ├── cascade.py       Evaluation tiers and filter outcomes
+│   ├── archive.py       Elite sequences re-seeded into later batches
+│   ├── convergence.py   Entropy and best-score plateau detection
+│   └── loop.py          Optimizer and mutable state
+├── adapters/      Interfaces to external tools
+└── io/            Configuration, checkpoints, and content-addressed cache
 ```
 
-**`core` imports nothing from `adapters`.** That one rule is why the test
-suite runs in a second on a laptop with no GPU, no ProteinMPNN checkout and
-no network. The entire external surface is three protocols:
+The optimization core does not import from adapters. This separation allows the
+core to be tested without a GPU, a ProteinMPNN installation, or network access.
+External tools are accessed through three protocols:
 
 ```python
 Designer.design(pssm, n)          -> list[Design]
@@ -92,30 +100,35 @@ Folder.fold(designs, n_seeds)     -> list[Structure]
 Scorer.score(designs, structures) -> list[dict[str, float]]
 ```
 
-Swapping ESMFold2-Fast for Boltz-2 is a config line.
+This design allows components to be exchanged through configuration — for
+example, using a different folding backend.
 
 ---
 
 ## The method
 
-### The matrix
+### The sequence prior
 
-Two arrays, and the second is the interesting one:
+InsSilico maintains two arrays:
 
-| | shape | meaning |
+| Array | Shape | Meaning |
 |---|---|---|
-| `bias` | `(L, 21)` | per-position amino-acid probabilities |
-| `coef` | `(L,)` | per-position **trust**: 0 = ignore the matrix and let ProteinMPNN's structural prior decide, 1 = matrix only |
+| `bias` | `(L, 21)` | Per-position amino acid probabilities |
+| `coef` | `(L,)` | Per-position influence of the matrix: 0 leaves the choice to ProteinMPNN's structural prior; 1 gives full weight to the matrix |
 
-ProteinMPNN takes both natively (`--pssm_jsonl`, `--pssm_multi`,
-`--pssm_bias_flag`), so nothing is patched into the model. `coef` starts at
-zero everywhere and anneals upward only at positions where the loop has
-accumulated evidence — per-position annealing for free.
+ProteinMPNN supports PSSM inputs through `--pssm_jsonl`, `--pssm_multi`, and
+`--pssm_bias_flag`, so the model itself does not need to be modified.
 
-### The update
+The coefficient starts at zero at every position and increases as the loop
+accumulates evidence. This allows the influence of the learned sequence prior
+to vary by position.
+
+### Updating the matrix
+
+After each batch, surviving designs are ranked and used to update the PSSM:
 
 ```
-1. cascade → composite rank per surviving design (within batch)
+1. cascade → composite rank per surviving design, within the batch
 2. w_k = softmax(-rank_k / τ)
 3. counts[i][seq_k[i]] += w_k          for each mutable position i
 4. F = normalise(counts)
@@ -123,62 +136,70 @@ accumulated evidence — per-position annealing for free.
 6. coef[i] ← coef_max · (1 - 2^(-evidence_i / half_life))
 ```
 
-Two deliberate choices:
+The update makes several deliberate choices:
 
-**Ranks, not raw scores.** ipSAE, pLDDT, RMSD and a ΔG are in incommensurate
-units; a weighted sum silently encodes an arbitrary exchange rate between
-them. Each metric is ranked within the batch, then fused.
+- **Rank metrics before combining them.** Metrics such as ipSAE, pLDDT, RMSD,
+  and predicted binding energy have different units and scales. Summing their
+  raw values would silently encode an arbitrary exchange rate between them, so
+  each is ranked within the batch and the ranks are fused.
+- **Use relative performance to update the PSSM.** Designs are compared only
+  with others in the same batch. An absolute reward would drift upward as the
+  population improves, and the matrix would end up chasing its own moving
+  baseline rather than tracking real differences between designs.
+- **Retain information from failures.** A design that fails a gate contributes
+  negative evidence at the positions responsible, rather than being discarded
+  silently. Set `use_failures: false` to test the effect of removing this
+  behavior.
 
-**Relative, not absolute.** An absolute reward drifts as the population
-improves and the matrix chases its own tail. Everything is normalised within
-batch.
+Because the best design in every batch receives a composite value of 1.0, that
+value cannot be used to track improvement across iterations. Archive ordering
+and convergence detection therefore use `primary`, the raw value of the leading
+metric. Both values are retained for each design.
 
-The consequence is a subtlety worth knowing: `composite` is 1.0 for the best
-design of *every* batch, so it can never show improvement. Convergence
-detection and archive ordering use `primary`, the raw value of the leading
-metric. Both numbers are carried on every design.
+### Gates and scores
 
-**Failures count.** A design that dies at a gate contributes negative
-evidence at the position that killed it, instead of vanishing. Set
-`use_failures: false` to ablate.
-
-### Gates are not scores
+Gates define requirements that a design must satisfy; scores rank the designs
+that pass.
 
 ```python
 Gate:   (Design, Structure) -> GateResult(passed, reason, positions)
 Scorer: (Design, Structure) -> dict[str, float]
 ```
 
-The temptation is to fold the epitope check into the composite with a large
-weight. Don't. A weighted sum will eventually trade a confident complex at
-the wrong site against a tentative one at the right site, and the loop will
-enrich for designs that bind somewhere plausible and useless.
+For example, if binding to a particular epitope is essential, an epitope gate
+can exclude designs predicted to bind elsewhere. Treating epitope recognition
+only as a weighted score could allow a strong score on another metric to
+compensate for binding at the wrong site.
 
-### Known limitation: epistasis
+### Limitation: residue interactions
 
-A PSSM is a factorised distribution. It cannot represent "E at 14 is good
-*only if* K at 22", and binding interfaces are full of such couplings. The
-`Archive` is the mitigation — whole elite sequences are re-seeded into each
-batch (`archive_fraction`) so good combinations survive even where the
-marginals cannot express them. It is a mitigation, not a fix, and it belongs
-in the limitations section of any write-up.
+A PSSM represents each position independently. It cannot directly capture a
+dependency such as "glutamate at position 14 is favorable only when lysine is
+present at position 22." Such interactions can be important at protein
+interfaces.
+
+The `Archive` partially addresses this limitation by re-seeding complete elite
+sequences into later batches through `archive_fraction`. This helps preserve
+favorable combinations, but it does not make the PSSM itself capable of
+modeling residue dependencies.
 
 ---
 
 ## Configuration
 
-Everything is data. See [`configs/example.yaml`](configs/example.yaml), which
-runs as-is on the mock backend.
+Campaigns are defined through configuration files. See
+[`configs/example.yaml`](configs/example.yaml) for an example that runs with the
+mock backend.
 
 ```yaml
 target:
   sequence: "NHYVFMWVRQ..."     # or pdb + chain
 binder:
   sequence: "LGVFVCEALA..."     # or pdb + chain
-  fixed: [6, 28]                # PDB residue numbers, never designed
+  fixed: [6, 28]                # PDB residue numbers; never redesigned
 
 cascade:
-  - name: sequence              # free, before folding
+  - name: sequence              # Filters applied before folding
     gates: [{type: no_new_cysteine}, {type: no_glycosylation_sequon}]
   - name: fold_cheap
     fold: true
@@ -190,98 +211,124 @@ cascade:
     gates: [{type: epitope_contact, epitope: [12, 14, 16], min_fraction: 0.5}]
 ```
 
-Positions in the config are **PDB residue numbers**, resolved through
-`ResidueMap`. Nothing else in the codebase does index arithmetic.
+Positions in the configuration use PDB residue numbers and are resolved through
+`ResidueMap`. No other module performs index arithmetic on residues.
 
-### Gates available
+### Available gates
 
-| type | catches |
+| Gate | Purpose |
 |---|---|
-| `length_unchanged`, `fixed_positions_unchanged` | index-mapping bugs |
-| `no_new_cysteine` | extra Cys scrambling an existing disulfide pattern |
-| `no_glycosylation_sequon` | N-X-S/T, which yeast will glycosylate |
-| `no_protease_site` | KR / RR, cleaved in the yeast secretory pathway |
-| `monomer_fold` | the design stopped being the scaffold |
-| `disulfide_connectivity` | right cysteines, **wrong partners** |
-| `epitope_contact` | bound somewhere other than the intended site |
-| `metric_threshold` | any numeric cutoff, from YAML |
+| `length_unchanged` | Check that the sequence length has not changed |
+| `fixed_positions_unchanged` | Check that fixed residues have not been redesigned |
+| `no_new_cysteine` | Exclude new cysteines that could interfere with an existing disulfide pattern |
+| `no_glycosylation_sequon` | Exclude N-X-S/T sequons that may be glycosylated in yeast |
+| `no_protease_site` | Exclude KR/RR sites that may be cleaved in the yeast secretory pathway |
+| `monomer_fold` | Check whether the predicted binder retains its scaffold |
+| `disulfide_connectivity` | Check predicted disulfide partners, not merely that cysteines are present |
+| `epitope_contact` | Check whether the predicted binder contacts the intended target site |
+| `metric_threshold` | Apply a configurable numerical cutoff |
 
 ---
 
 ## Choosing the tools
 
-Defaults and the reasoning, so you can disagree deliberately:
+The default components reflect the intended use case: iterative redesign and
+screening of an existing binder scaffold. They can be changed as the project
+develops or as a particular campaign requires.
 
-**Designer — ProteinMPNN, `v_48_002`.** The low-noise checkpoint, for
-close-to-native redesign. The default `v_48_020` is tuned for de novo
-backbones and costs sequence recovery on a natural scaffold.
+**Sequence design — ProteinMPNN, `v_48_002`.** This low-noise checkpoint is
+intended for redesign close to an existing structure. The default `v_48_020` is
+tuned for de novo backbones. The choice of checkpoint affects sequence recovery
+and should be evaluated for the scaffold being designed.
 
-**Folder — ESMFold2-Fast.** A genuine all-atom co-folder that takes a single
-sequence, so there is no MSA step in the loop — which suits designed binders
-that have no meaningful alignment anyway. All-atom means disulfides are
-modelled. Buy accuracy back with **seeds**, not by switching model:
-`n_seeds` is the tier dial, and seed dispersion is itself a discriminator
-(`seed_spread`).
+**Structure prediction — ESMFold2-Fast.** The proposed folding backend supports
+all-atom complex prediction without requiring an MSA step in the loop, which
+suits designed sequences that have no meaningful alignment. All-atom prediction
+also means disulfides are modelled explicitly. Multiple seeds can be used at
+different cascade tiers through `n_seeds`; variation across seeds is recorded as
+`seed_spread` and is itself a useful discriminator.
 
-**Interface metric — ipSAE, not ipTM.** ipTM is diluted across the whole
-complex, so a short binder against a large target gets a score dominated by
-the target. [DunbrackLab/IPSAE](https://github.com/DunbrackLab/IPSAE) reads
-AF2, AF3 and Boltz output and emits ipSAE, pDockQ, pDockQ2 and LIS in one
-pass.
+**Interface confidence — ipSAE.** ipTM is computed across the whole complex, so
+for a short binder against a large target it is dominated by the target and
+discriminates poorly. ipSAE restricts the calculation to the interface and is
+the better default here.
+[DunbrackLab/IPSAE](https://github.com/DunbrackLab/IPSAE) supports several
+structure-prediction output formats and reports ipSAE, pDockQ, pDockQ2, and LIS
+in a single pass.
 
-**Energy — PRODIGY first, Rosetta late.** PRODIGY is fast, free and carries
-no licence entanglement. ΔΔG on an unrelaxed predicted structure is noise,
-and PyRosetta is not free for commercial use — keep it optional.
+**Interface energy — PRODIGY first, Rosetta later.** PRODIGY provides a
+relatively fast initial estimate and carries no licensing complications. Rosetta
+can be used for more detailed analysis of selected candidates, with attention to
+structure preparation and licensing. Energy estimates from unrelaxed predicted
+structures should be interpreted cautiously.
 
-**Dropped deliberately:** rigid-body docking (co-folding dominates it now),
-Foldseek interface clustering inside the loop (cluster by sequence instead),
-and MD (final candidates only, never per iteration).
+Rigid-body docking, interface clustering with Foldseek, and molecular dynamics
+are not part of the default iterative loop. They may still be useful for
+particular systems or for follow-up analysis of selected candidates.
 
-> Two things to check before a real campaign. **Truncate your target** to the
-> binding site — it matters more than any model choice for whether the thing
-> runs at all. And verify licences and training-data cutoffs for whatever
-> weights you use, then record both in your methods.
+> **Before a real campaign.** Truncate the target to a construct containing the
+> binding site and enough structural context to represent it. Co-folding cost
+> grows steeply with total sequence length, so for a large receptor this
+> decision affects whether a campaign is feasible at all — often more than the
+> choice of folding model. Also verify and record the licenses and
+> training-data cutoffs for the tools and model weights used.
 
 ---
 
 ## Running a real campaign
 
 ```bash
-inssilico check --config configs/mine.yaml    # validate installs FIRST
-inssilico run   --config configs/mine.yaml --out runs/campaign-01
+inssilico check  --config configs/mine.yaml
+inssilico run    --config configs/mine.yaml --out runs/campaign-01
 inssilico resume --config configs/mine.yaml --run runs/campaign-01
 ```
 
-`check` is not optional politeness. The single most common silent failure is
-a `--pssm_jsonl` or `--fixed_positions_jsonl` file keyed by chain instead of
-PDB stem: ProteinMPNN then matches no structure, ignores the file, and the
-run looks identical to one where the PSSM simply had no effect. The adapter
-raises on this rather than letting it through.
+Run `check` before launching a campaign to validate the configuration and
+external installations.
 
-State is four things — `pssm`, `archive`, `iteration`, `rng` — checkpointed
-every iteration to `runs/<id>/iter_NNNN/`. Resume is exact and tested.
+One important ProteinMPNN integration detail is the key used in `--pssm_jsonl`
+and `--fixed_positions_jsonl` files. These are keyed by PDB stem, then chain. If
+they are keyed by chain alone, ProteinMPNN matches no structure and ignores the
+file — which is indistinguishable from the PSSM simply having no effect. The
+adapter checks for this condition and raises an error.
+
+The optimizer checkpoints four state components — `pssm`, `archive`,
+`iteration`, and `rng` — at each iteration under `runs/<id>/iter_NNNN/`. Resume
+behavior is tested with the mock backend.
 
 ---
 
-## Calibrating your filters
+## Calibrating filters
 
-**Do this before you trust any threshold.** Published cutoffs (interaction
-PAE < 7, complex pLDDT > 0.90, binder-aligned RMSD < 1.5 Å) were fitted to de
-novo minibinders — a different modality from a short, constrained, natural
-scaffold. They are a prior, not a calibration.
+Thresholds should be calibrated for the system being designed. Published cutoffs
+for metrics such as interaction PAE, complex pLDDT, or binder-aligned RMSD were
+developed for different targets and binder modalities and should not
+automatically be treated as universal.
 
-If you have measured binding data for sequences you have already designed,
-re-fold a sample through your configured cascade, compute every metric, and
-plot each against the measured outcome. You get a precision-recall curve per
-metric and a direct answer to which filter predicts binding *for your
-system*. It is the cheapest high-value experiment available, and it is a
-publishable figure in its own right.
+If experimental binding data are available for previously designed sequences,
+one approach is to:
+
+1. Process a representative set through the configured prediction and scoring
+   cascade.
+2. Compare each metric with the measured binding outcome.
+3. Evaluate the trade-off between retaining experimentally validated binders and
+   excluding non-binders.
+4. Choose thresholds appropriate for the campaign's experimental capacity and
+   objectives.
+
+These analyses can help identify which metrics are informative for a particular
+target and scaffold. Their reliability will depend on the size and composition
+of the experimental dataset.
 
 ---
 
 ## Benchmarking
 
-Three arms, one shared config, same total compute:
+The repository includes configurations for three approaches:
+
+1. **One-shot** — ProteinMPNN sampling without iterative PSSM updates.
+2. **Fixed PSSM** — sampling with a sequence prior that remains unchanged.
+3. **Adaptive** — sampling with the feedback-guided PSSM update.
 
 ```bash
 for arm in oneshot fixed_pssm adaptive; do
@@ -289,36 +336,50 @@ for arm in oneshot fixed_pssm adaptive; do
 done
 ```
 
-The adaptive method spends more per design, so **equal-compute is the only
-fair comparison** and the first thing a reviewer will ask for. Add an
-external reference such as BoltzGen as a fourth `Designer` adapter.
+The intended comparison uses a shared configuration and equal total compute.
+This matters because an iterative approach can spend more computation per design
+than a one-shot approach. The benchmark can also be extended with an external
+reference, such as a BoltzGen-based design adapter.
+
+These comparisons have not yet been completed. The adaptive method's value
+remains an open question until it is evaluated against the baselines.
 
 ---
 
 ## Testing
 
 ```bash
-pytest -q                    # 60 tests, no GPU, ~1 second
-pytest tests/test_loop.py    # end-to-end on the mock
+pytest -q                    # Core tests; no GPU; ~1 second
+pytest tests/test_loop.py    # End-to-end test with the mock backend
 ```
 
-The mock folder scores by identity to a hidden sequence, which makes
-convergence a verifiable property rather than a vibe: `test_loop.py` asserts
-the matrix moves toward it, that entropy falls, that `coef` anneals from
-zero, that fixed positions never change, and that resume is exact.
+The mock folder scores designs against a hidden sequence, allowing the
+optimization loop to be tested against a known objective. The end-to-end tests
+check that the matrix moves toward that sequence, entropy decreases, `coef`
+increases from zero, fixed positions remain unchanged, and a checkpointed run
+resumes exactly.
 
-**The real adapters are not covered by CI** — they shell out to ProteinMPNN
-and need a GPU. Use `inssilico check` against your own install.
+The real adapters are not covered by CI. They depend on external tools and may
+require a GPU. Use `inssilico check` to validate your own installation before
+running a campaign.
 
 ---
 
 ## Citing the tools
 
-Dauparas et al. 2022 (ProteinMPNN) · Candido et al. 2026 (ESMFold2) ·
-Dunbrack 2025 (ipSAE) · Xue et al. 2016 (PRODIGY). Check each project's own
-licence; they are not all the same, and some restrict commercial or
-drug-development use.
+InsSilico builds on methods and software developed by other groups. Please cite
+the relevant original publications and software for the components used in your
+campaign, including:
 
-## Licence
+- Dauparas et al. (2022), ProteinMPNN
+- Candido et al. (2026), ESMFold2
+- Dunbrack (2025), ipSAE
+- Xue et al. (2016), PRODIGY
 
-MIT. Note that PyRosetta, if you enable it, is not free for commercial use.
+Check the license for each tool and set of model weights separately,
+particularly for commercial or drug-development use.
+
+## License
+
+MIT. External tools and model weights have their own licenses. PyRosetta, if
+enabled, requires separate consideration for commercial use.
