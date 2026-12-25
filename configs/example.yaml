@@ -1,0 +1,121 @@
+# InsSilico — generic two-protein example.
+#
+# Nothing here is specific to any scaffold: `target` is whatever you want
+# bound, `binder` is whatever you are designing. Swap both and the pipeline
+# is unchanged.
+#
+# Run it as-is with the mock backend (no GPU, seconds):
+#     inssilico run --config configs/example.yaml --out runs/example
+
+backend: mock          # mock | real
+
+target:
+  # Give a sequence, or a pdb + chain. The target never changes, so if you
+  # use a real folder with MSA conditioning, compute its MSA once and cache
+  # it — that is where most people lose their compute.
+  sequence: "NHYVFMWVRQASLDGNRMPVRIQPEDQKPIGEKTKKNYKPLPLQNQYENLIGAKTDKYYGAQAHMVDQNE"
+  chain: B
+  start: 1
+
+binder:
+  sequence: "LGVFVCEALAEMYLTWTPLMHMKGYADCYRVFRKMAPTQE"
+  chain: A
+  start: 1
+
+  # Positions below are PDB residue numbers, resolved through the ResidueMap.
+  # Nothing else in the codebase does index arithmetic on residues.
+
+  # Optional: restrict design to one or more segments. Omit to allow all.
+  # mutable_segments:
+  #   - [20, 45]
+
+  # Never designed. Structural cysteines belong here, not in the matrix:
+  # ProteinMPNN enforces fixed_positions directly so they cannot drift.
+  fixed: [6, 28]          # the two cysteines; see disulfide note in the README
+
+scoring:
+  # Rank-fused within batch, never weight-summed on raw values: ipSAE,
+  # pLDDT, RMSD and a dG are in incommensurate units and any weighted sum
+  # silently encodes an arbitrary exchange rate between them.
+  #
+  # The FIRST metric is the primary: its raw value drives convergence
+  # detection and archive ordering, because a within-batch rank is 1.0 for
+  # the best design of every batch and can never show improvement.
+  metrics:
+    - {name: ipsae,          higher_is_better: true,  weight: 1.0}
+    - {name: interface_pae,  higher_is_better: false, weight: 1.0}
+    - {name: complex_plddt,  higher_is_better: true,  weight: 0.5}
+    - {name: binder_rmsd,    higher_is_better: false, weight: 0.5}
+    - {name: seed_spread,    higher_is_better: false, weight: 0.3}
+
+cascade:
+  # Tiers run in order and get more expensive. Accuracy is bought with
+  # seeds rather than by switching model, so n_seeds is the tier dial.
+
+  - name: sequence              # free, before anything is folded
+    gates:
+      - {type: length_unchanged}
+      - {type: fixed_positions_unchanged}
+      - {type: no_new_cysteine}
+      - {type: no_glycosylation_sequon}   # yeast will glycosylate N-X-S/T
+      - {type: no_protease_site}          # KEX2 cleaves KR / RR
+
+  - name: fold_cheap            # kill obvious failures on 1-2 seeds
+    fold: true
+    score: true
+    n_seeds: 2
+    gates:
+      - {type: monomer_fold, max_rmsd: 2.5, min_plddt: 0.65}
+    keep_fraction: 0.4
+
+  - name: fold_deep             # real ranking on the survivors
+    fold: true
+    score: true
+    n_seeds: 24
+    gates:
+      # A hard gate, never a score term. A confident complex at the wrong
+      # site is worse than a tentative one at the right site, and a
+      # weighted sum will happily trade them.
+      - {type: epitope_contact, epitope: [12, 14, 16, 18, 20], min_fraction: 0.5}
+      - {type: metric_threshold, metric: interface_pae, maximum: 10.0}
+    keep_fraction: 0.25
+
+  - name: energy                # costly scorers on the top slice only
+    score: true
+    keep_n: 20
+
+loop:
+  batch_size: 200
+  max_iterations: 30
+  eta: 0.2                # PSSM learning rate
+  tau: 0.3                # selection temperature
+  selection: softmax      # softmax | truncation
+  archive_fraction: 0.2   # share of each batch re-seeded from elites
+  coef_half_life: 20.0    # how fast per-position trust anneals up
+  coef_max: 0.8
+  use_failures: true      # gate failures teach the matrix too
+  failure_penalty: 0.5
+  seed: 0
+
+archive:
+  capacity: 200
+  min_distance: 1
+
+convergence:
+  window: 5
+  entropy_tol: 0.01
+  score_tol: 0.001
+  min_iterations: 8
+
+# Only read when backend: real
+mpnn:
+  repo: /path/to/ProteinMPNN
+  pdb: /path/to/binder.pdb
+  chain: A
+  model_name: v_48_002    # low-noise, for close-to-native redesign
+  sampling_temp: 0.2
+  pssm_multi: 0.3
+
+folder:
+  model: biohub/ESMFold2-Fast
+  device: cuda

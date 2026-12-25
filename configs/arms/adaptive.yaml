@@ -1,0 +1,9 @@
+# Arm 3 — the method under test. Feedback updates the matrix each round.
+# Differs from the other two arms in `loop` only; everything else is shared
+# with configs/example.yaml so the comparison is like for like.
+loop:
+  eta: 0.2                # matrix moves toward what scored well
+  tau: 0.3
+  archive_fraction: 0.2
+  coef_max: 0.8
+  use_failures: true

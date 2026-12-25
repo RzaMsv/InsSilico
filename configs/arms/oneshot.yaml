@@ -1,0 +1,11 @@
+# Arm 1 — baseline. Plain ProteinMPNN, no PSSM guidance, one round.
+# Give it the same total compute budget as the other arms: the adaptive
+# method spends more per design, so equal-compute is the only fair test and
+# the first thing a reviewer will ask for.
+loop:
+  eta: 0.0
+  max_iterations: 1
+  batch_size: 6000        # match the others' total design count
+  archive_fraction: 0.0
+  coef_max: 0.0           # ignore the matrix entirely
+  use_failures: false

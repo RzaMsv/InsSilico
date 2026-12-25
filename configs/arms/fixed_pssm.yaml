@@ -1,0 +1,8 @@
+# Arm 2 — a fixed sequence prior. The matrix is built once from the initial
+# ProteinMPNN library and never updated, which isolates how much of any
+# gain comes from the prior itself rather than from the feedback.
+loop:
+  eta: 0.0                # no update
+  archive_fraction: 0.2
+  coef_max: 0.8
+  use_failures: false

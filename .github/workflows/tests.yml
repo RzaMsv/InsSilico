@@ -1,0 +1,22 @@
+name: tests
+
+on:
+  push: { branches: [main] }
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -e ".[dev]"
+      # The core loop has no GPU or external-tool dependency, which is the
+      # whole point of the adapter boundary: CI exercises the optimiser.
+      - run: pytest -q
+      - run: inssilico demo --iterations 8 --batch 60
